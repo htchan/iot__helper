@@ -168,8 +168,7 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
 
     // 5. Encrypt
 #if defined(ESP8266)
-    uint16_t encLen = aesLib.encrypt(raw_buffer, (uint16_t)plain_len, packet.ciphertext, (byte *)encryption_key, 128, packet.iv);
-    (void)encLen;
+    aesLib.encrypt(raw_buffer, (uint16_t)plain_len, packet.ciphertext, (byte *)encryption_key, 128, packet.iv);
 #elif defined(ESP32)
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
