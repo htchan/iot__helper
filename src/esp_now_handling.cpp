@@ -58,69 +58,66 @@ void remove_esp_now_peer(uint8_t *peer_mac)
 #endif
 }
 
+// Maximum serialized msg length supported by the software encryption
+// (see docs/v1/esp-now-design.md: each msg can only contain 224 characters).
+static const size_t MAX_CONTENT_LEN = 224;
+
+// Build a sub-event holding the pairs [from, to)
+static esp_now_event_t build_event_chunk(const esp_now_event_t &event, size_t from, size_t to)
+{
+    esp_now_event_t chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    for (size_t i = from; i < to; i++)
+    {
+        if (!msg_append(&chunk, event.data[i].key, event.data[i].value))
+            break;
+    }
+    return chunk;
+}
+
 void send_esp_now_event(const char *peer_mac, const esp_now_event_t &event, const char *encryption_key)
 {
     // The software encryption uses a fixed size ciphertext buffer (see
     // docs/v1/esp-now-design.md), so an event whose serialized content is longer
     // than the supported maximum has to be split into multiple ESP-NOW messages.
-    // Every message keeps the original event name and carries a subset of the
-    // key/value pairs.
+    // Every message carries a subset of the key/value pairs.
 
-    const char *event_name = event.event;
-    char keys[8][10];
-    char values[8][6];
-    int pair_count = 0;
-    for (int i = 0; i < 8; i++)
+    // An event without any pair still produces one (empty) message.
+    if (event.count == 0)
     {
-        if (event.data[i].key[0] == '\0')
-        {
-            break;
-        }
-        strncpy(keys[pair_count], event.data[i].key, sizeof(keys[pair_count]) - 1);
-        strncpy(values[pair_count], event.data[i].value, sizeof(values[pair_count]) - 1);
-        pair_count++;
+        encrypted_packet_t encrypted_content = encrypt_event(event, encryption_key);
+        esp_now_send((uint8_t *)peer_mac, (uint8_t *)&encrypted_content, sizeof(encrypted_content));
+        return;
     }
 
-    const int MAX_CONTENT_LEN = 224; // maximum content length supported by the software encryption
-    int start = 0;
-    while (start < pair_count)
+    size_t start = 0;
+    while (start < event.count)
     {
-        int end = start;
-        int content_len = (int)strlen(event_name);
-        while (end < pair_count)
+        // Find the largest end such that the msg built from the pairs
+        // [start, end) is within the maximum length. A chunk always
+        // keeps at least one pair.
+        size_t end = start;
+        while (end < event.count)
         {
-            int pair_len = (int)strlen(keys[end]) + (int)strlen(values[end]) + 2; // key + ':' + value + separator
-            if (content_len + pair_len > MAX_CONTENT_LEN && end > start)
-            {
+            esp_now_event_t trial = build_event_chunk(event, start, end + 1);
+            if (trial.count == 0)
+                break; // this pair could not be added (allocation failed)
+            if (end > start && strlen(msg_to_string(&trial)) > MAX_CONTENT_LEN)
                 break;
-            }
-            content_len += pair_len;
             end++;
         }
-
-        esp_now_event_t out_event;
-        memset(&out_event, 0, sizeof(out_event));
-        strncpy(out_event.event, event_name, sizeof(out_event.event) - 1);
-        for (int i = start; i < end; i++)
+        if (end == start)
         {
-            strncpy(out_event.data[i - start].key, keys[i], sizeof(out_event.data[i - start].key) - 1);
-            strncpy(out_event.data[i - start].value, values[i], sizeof(out_event.data[i - start].value) - 1);
+            // No pair could be added (e.g. allocation failed); stop here
+            // instead of looping forever.
+            break;
         }
 
-        encrypted_packet_t encrypted_content = encrypt_event(out_event, encryption_key);
+        esp_now_event_t chunk = build_event_chunk(event, start, end);
+        encrypted_packet_t encrypted_content = encrypt_event(chunk, encryption_key);
         esp_now_send((uint8_t *)peer_mac, (uint8_t *)&encrypted_content, sizeof(encrypted_content));
-
+        free_msg(&chunk);
         start = end;
-    }
-
-    // Send a message even when the event carries no key/value pair.
-    if (pair_count == 0)
-    {
-        esp_now_event_t out_event;
-        memset(&out_event, 0, sizeof(out_event));
-        strncpy(out_event.event, event_name, sizeof(out_event.event) - 1);
-        encrypted_packet_t encrypted_content = encrypt_event(out_event, encryption_key);
-        esp_now_send((uint8_t *)peer_mac, (uint8_t *)&encrypted_content, sizeof(encrypted_content));
     }
 }
 
@@ -154,14 +151,32 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     packet.sequence_num[2] = (uint8_t)((s_sequence_num >> 16) & 0xFF);
     packet.sequence_num[3] = (uint8_t)((s_sequence_num >> 24) & 0xFF);
 
-    // 4. Copy struct to raw buffer (144 bytes)
-    uint8_t raw_buffer[144];
-    memcpy(raw_buffer, &event, sizeof(esp_now_event_t));
+    // 4. Serialize the event to its string form (see msg_to_string)
+    const char *s = msg_to_string(&event);
+    size_t content_len = strlen(s);
+
+    // The msg must stay within the maximum content length supported by the
+    // software encryption. send_esp_now_event takes care of splitting
+    // events, so this only triggers for invalid input.
+    if (content_len > MAX_CONTENT_LEN)
+    {
+        content_len = MAX_CONTENT_LEN;
+    }
+
+    // The plaintext is the serialized event string; zero-pad it to a multiple
+    // of 16 bytes (the AES block size).
+    size_t plain_len = ((content_len + 15) / 16) * 16;
+    if (plain_len < 16)
+        plain_len = 16;
+    uint8_t raw_buffer[MAX_CONTENT_LEN];
+    memset(raw_buffer, 0, sizeof(raw_buffer));
+    if (content_len > 0)
+        memcpy(raw_buffer, s, content_len);
 
     // 5. Encrypt
 #if defined(ESP8266)
-    uint16_t encLen = aesLib.encrypt(raw_buffer, sizeof(raw_buffer), packet.ciphertext, (byte *)encryption_key, 128, packet.iv);
-    packet.actual_length = (uint8_t)(sizeof(esp_now_event_t)); // 144
+    uint16_t encLen = aesLib.encrypt(raw_buffer, (uint16_t)plain_len, packet.ciphertext, (byte *)encryption_key, 128, packet.iv);
+    (void)encLen;
 #elif defined(ESP32)
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
@@ -170,51 +185,50 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     uint8_t iv_copy[16];
     memcpy(iv_copy, packet.iv, 16);
 
-    // PKCS#7 Padding: 144 bytes is a multiple of 16, so add a 16-byte padding block of value 0x10
-    uint8_t padded_buffer[160];
-    memcpy(padded_buffer, raw_buffer, 144);
-    for (int i = 144; i < 160; i++)
-    {
-        padded_buffer[i] = 16;
-    }
-
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, 160, iv_copy, padded_buffer, packet.ciphertext);
+    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, plain_len, iv_copy, raw_buffer, packet.ciphertext);
     mbedtls_aes_free(&aes);
-
-    packet.actual_length = (uint8_t)(sizeof(esp_now_event_t)); // 144
 #endif
+
+    // actual_length is the length of the unpadded plaintext data
+    packet.actual_length = (uint8_t)content_len;
 
     return packet;
 }
 
+// --- DECRYPT FUNCTION ---
 bool decrypt_event(const encrypted_packet_t &packet, const char *encryption_key, esp_now_event_t &out_event)
 {
-    uint8_t decrypted_buffer[144];
+    uint8_t decrypted_buffer[MAX_CONTENT_LEN];
+    memset(decrypted_buffer, 0, sizeof(decrypted_buffer));
+
+    // actual_length is the length of the unpadded plaintext data; CBC needs
+    // a block aligned length, so round up.
+    size_t plain_len = packet.actual_length;
+    if (plain_len > MAX_CONTENT_LEN)
+        plain_len = MAX_CONTENT_LEN;
+    size_t dec_len = ((plain_len + 15) / 16) * 16;
+    if (dec_len < 16)
+        dec_len = 16;
+
     uint8_t iv_copy[16];
-    uint8_t actual_len = packet.actual_length;
-
-    // boot_id and sequence_num are informational headers; only the IV and ciphertext are used for decryption
-    // boot_id: packet.boot_id, sequence_num: packet.sequence_num
-
     memcpy(iv_copy, packet.iv, 16);
 
 #if defined(ESP8266)
-    memcpy(decrypted_buffer, packet.ciphertext, actual_len);
-    aesLib.decrypt(decrypted_buffer, actual_len, decrypted_buffer, (byte *)encryption_key, 128, (byte *)packet.iv);
-    memcpy(&out_event, decrypted_buffer, sizeof(esp_now_event_t));
-    return true;
-
+    memcpy(decrypted_buffer, packet.ciphertext, dec_len);
+    aesLib.decrypt(decrypted_buffer, (uint16_t)dec_len, decrypted_buffer, (byte *)encryption_key, 128, (byte *)packet.iv);
 #elif defined(ESP32)
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
     mbedtls_aes_setkey_dec(&aes, (const uint8_t *)encryption_key, 128);
 
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, actual_len, iv_copy, packet.ciphertext, decrypted_buffer);
+    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, dec_len, iv_copy, packet.ciphertext, decrypted_buffer);
     mbedtls_aes_free(&aes);
-
-    memcpy(&out_event, decrypted_buffer, sizeof(esp_now_event_t));
-    return true;
 #endif
+
+    // The decrypted buffer holds the serialized event string
+    // (e.g. "temp/ste:25.5","humi/ste:60"); the string is NUL-terminated
+    // within the unpadded plaintext length.
+    return string_to_msg((const char *)decrypted_buffer, &out_event);
 }
 
 // Convert esp_now_event_t to string (for serial communication)
