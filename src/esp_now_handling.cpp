@@ -94,15 +94,22 @@ void send_esp_now_event(const char *peer_mac, const esp_now_event_t &event, cons
     while (start < event.count)
     {
         // Find the largest end such that the msg built from the pairs
-        // [start, end) is within the maximum length.
+        // [start, end) is within the maximum length. Each pair "k:v"
+        // contributes strlen(k) + strlen(v) + 3 characters, plus one
+        // comma between consecutive pairs, so the msg length can be
+        // computed without building the chunk.
         size_t end = start;
+        size_t msg_len = 0;
         while (end < event.count)
         {
-            esp_now_event_t trial = build_event_chunk(event, start, end + 1);
-            bool fits = (trial.count > 0) && (strlen(msg_to_string(&trial)) <= MAX_CONTENT_LEN);
-            free_msg(&trial); // the trial is only used to measure the chunk
-            if (!fits)
+            const esp_now_data_t *item = &event.data[end];
+            if (!item->key || !item->value)
                 break;
+            size_t piece_len = strlen(item->key) + strlen(item->value) + 3;
+            size_t new_len = msg_len + (end > start ? 1 : 0) + piece_len;
+            if (new_len > MAX_CONTENT_LEN)
+                break;
+            msg_len = new_len;
             end++;
         }
         if (end == start)
