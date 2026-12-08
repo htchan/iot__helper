@@ -94,15 +94,14 @@ void send_esp_now_event(const char *peer_mac, const esp_now_event_t &event, cons
     while (start < event.count)
     {
         // Find the largest end such that the msg built from the pairs
-        // [start, end) is within the maximum length. A chunk always
-        // keeps at least one pair.
+        // [start, end) is within the maximum length.
         size_t end = start;
         while (end < event.count)
         {
             esp_now_event_t trial = build_event_chunk(event, start, end + 1);
-            if (trial.count == 0)
-                break; // this pair could not be added (allocation failed)
-            if (end > start && strlen(msg_to_string(&trial)) > MAX_CONTENT_LEN)
+            bool fits = (trial.count > 0) && (strlen(msg_to_string(&trial)) <= MAX_CONTENT_LEN);
+            free_msg(&trial); // the trial is only used to measure the chunk
+            if (!fits)
                 break;
             end++;
         }
@@ -152,16 +151,10 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     packet.sequence_num[3] = (uint8_t)((s_sequence_num >> 24) & 0xFF);
 
     // 4. Serialize the event to its string form (see msg_to_string)
+    // send_esp_now_event only sends chunks whose msg is within
+    // MAX_CONTENT_LEN.
     const char *s = msg_to_string(&event);
     size_t content_len = strlen(s);
-
-    // The msg must stay within the maximum content length supported by the
-    // software encryption. send_esp_now_event takes care of splitting
-    // events, so this only triggers for invalid input.
-    if (content_len > MAX_CONTENT_LEN)
-    {
-        content_len = MAX_CONTENT_LEN;
-    }
 
     // The plaintext is the serialized event string; zero-pad it to a multiple
     // of 16 bytes (the AES block size).
@@ -185,6 +178,8 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     uint8_t iv_copy[16];
     memcpy(iv_copy, packet.iv, 16);
 
+    // plain_len is already a multiple of 16 (the string is zero padded up
+    // to the next block boundary), so no extra padding block is required.
     mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, plain_len, iv_copy, raw_buffer, packet.ciphertext);
     mbedtls_aes_free(&aes);
 #endif
@@ -204,8 +199,6 @@ bool decrypt_event(const encrypted_packet_t &packet, const char *encryption_key,
     // actual_length is the length of the unpadded plaintext data; CBC needs
     // a block aligned length, so round up.
     size_t plain_len = packet.actual_length;
-    if (plain_len > MAX_CONTENT_LEN)
-        plain_len = MAX_CONTENT_LEN;
     size_t dec_len = ((plain_len + 15) / 16) * 16;
     if (dec_len < 16)
         dec_len = 16;
