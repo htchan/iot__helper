@@ -11,7 +11,7 @@
 #include <espnow.h>
 #include <ESP8266WiFi.h>
 #include <AESLib.h>
-AESLib aesLib;
+extern AESLib aesLib;
 #endif
 
 // SecurePacket format per esp-now-design.md:
