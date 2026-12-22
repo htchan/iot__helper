@@ -4,32 +4,65 @@
 #include <cstdlib>
 #include <cctype>
 
-void init_esp_now()
-{
-    WiFi.mode(WIFI_STA);
+static esp_now_send_handler_t s_send_handler = nullptr;
+static esp_now_recv_handler_t s_recv_handler = nullptr;
+
 #if defined(ESP32)
+static void esp_now_send_trampoline(const uint8_t *mac_addr, esp_now_send_status_t status)
+{
+    if (s_send_handler)
+        s_send_handler(mac_addr, status == ESP_NOW_SEND_SUCCESS);
+}
 
-#if defined(CUSTOM_MAC_ADDR)
-    esp_wifi_set_mac(WIFI_IF_STA, (uint8_t *)CUSTOM_MAC_ADDR);
-#endif
-
-    esp_now_init();
-
-    esp_now_register_send_cb(nullptr);
-    esp_now_register_recv_cb(nullptr);
-
+static void esp_now_recv_trampoline(const uint8_t *mac_addr, const uint8_t *data, int len)
+{
+    if (s_recv_handler && len > 0)
+        s_recv_handler(mac_addr, data, (size_t)len);
+}
 #elif defined(ESP8266)
+static void esp_now_send_trampoline(uint8_t *mac_addr, uint8_t status)
+{
+    if (s_send_handler)
+        s_send_handler(mac_addr, status == 0);
+}
 
-#if defined(CUSTOM_MAC_ADDR)
-    wifi_set_macaddr(STATION_IF, (uint8_t *)CUSTOM_MAC_ADDR);
+static void esp_now_recv_trampoline(uint8_t *mac_addr, uint8_t *data, uint8_t len)
+{
+    if (s_recv_handler && len > 0)
+        s_recv_handler(mac_addr, data, (size_t)len);
+}
 #endif
 
+void init_esp_now(const uint8_t *custom_mac, uint8_t channel, esp_now_send_handler_t send_cb, esp_now_recv_handler_t recv_cb)
+{
+    s_send_handler = send_cb;
+    s_recv_handler = recv_cb;
+
+    WiFi.mode(WIFI_STA);
+
+#if defined(ESP32)
+    if (custom_mac != nullptr)
+        esp_wifi_set_mac(WIFI_IF_STA, (uint8_t *)custom_mac);
+    if (channel > 0)
+        esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+
     esp_now_init();
+    if (send_cb != nullptr)
+        esp_now_register_send_cb(esp_now_send_trampoline);
+    if (recv_cb != nullptr)
+        esp_now_register_recv_cb(esp_now_recv_trampoline);
+#elif defined(ESP8266)
+    if (custom_mac != nullptr)
+        wifi_set_macaddr(STATION_IF, (uint8_t *)custom_mac);
+    if (channel > 0)
+        wifi_set_channel(channel);
 
-    esp_now_register_send_cb(nullptr);
-    esp_now_register_recv_cb(nullptr);
+    esp_now_init();
     esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
-
+    if (send_cb != nullptr)
+        esp_now_register_send_cb(esp_now_send_trampoline);
+    if (recv_cb != nullptr)
+        esp_now_register_recv_cb(esp_now_recv_trampoline);
 #endif
 }
 
@@ -427,4 +460,14 @@ bool msg_append(esp_now_event_t *msg, const char *key, const char *value)
     msg->count = idx + 1;
     msg->cap = target_cap;
     return true;
+}
+
+bool decrypt_esp_now_packet(const uint8_t *data, size_t len, const char *encryption_key, esp_now_event_t &out_event)
+{
+    if (data == nullptr || encryption_key == nullptr || len < sizeof(encrypted_packet_t))
+        return false;
+
+    encrypted_packet_t packet;
+    memcpy(&packet, data, sizeof(packet));
+    return decrypt_event(packet, encryption_key, out_event);
 }

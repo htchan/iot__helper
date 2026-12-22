@@ -38,7 +38,10 @@ struct __attribute__((packed)) esp_now_event_t
     esp_now_data_t *data;
 };
 
-void init_esp_now();
+typedef void (*esp_now_send_handler_t)(const uint8_t *mac_addr, bool success);
+typedef void (*esp_now_recv_handler_t)(const uint8_t *mac_addr, const uint8_t *data, size_t len);
+
+void init_esp_now(const uint8_t *custom_mac, uint8_t channel, esp_now_send_handler_t send_cb, esp_now_recv_handler_t recv_cb);
 
 void send_esp_now_event(const char *peer_mac, const esp_now_event_t &event, const char *encryption_key);
 
@@ -51,6 +54,8 @@ void remove_esp_now_peer(uint8_t *peer_mac);
 encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encryption_key);
 
 bool decrypt_event(const encrypted_packet_t &packet, const char *encryption_key, esp_now_event_t &out_event);
+
+bool decrypt_esp_now_packet(const uint8_t *data, size_t len, const char *encryption_key, esp_now_event_t &out_event);
 
 void free_msg(esp_now_event_t *msg);
 
