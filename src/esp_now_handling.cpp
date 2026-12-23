@@ -91,9 +91,11 @@ void remove_esp_now_peer(uint8_t *peer_mac)
 #endif
 }
 
-// Maximum serialized msg length supported by the software encryption
-// (see docs/v1/esp-now-design.md: each msg can only contain 224 characters).
-static const size_t MAX_CONTENT_LEN = 224;
+// Maximum serialized msg length supported by the software encryption.
+// The ciphertext field is 224 bytes and PKCS#7 padding adds at most one
+// extra block, so the msg must not exceed 208 characters.
+static const size_t MAX_CONTENT_LEN = 208;
+static const size_t MAX_CIPHERTEXT_LEN = 224;
 
 // Build a sub-event holding the pairs [from, to)
 static esp_now_event_t build_event_chunk(const esp_now_event_t &event, size_t from, size_t to)
@@ -196,19 +198,27 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     const char *s = msg_to_string(&event);
     size_t content_len = strlen(s);
 
-    // The plaintext is the serialized event string; zero-pad it to a multiple
-    // of 16 bytes (the AES block size).
+    // The plaintext is the serialized event string; PKCS#7 pad it so the
+    // total length is a non-zero multiple of 16.
     size_t plain_len = ((content_len + 15) / 16) * 16;
-    if (plain_len < 16)
-        plain_len = 16;
-    uint8_t raw_buffer[MAX_CONTENT_LEN];
+    if (plain_len <= content_len)
+        plain_len += 16;
+    uint8_t raw_buffer[MAX_CIPHERTEXT_LEN];
     memset(raw_buffer, 0, sizeof(raw_buffer));
     if (content_len > 0)
         memcpy(raw_buffer, s, content_len);
+    uint8_t pad = (uint8_t)(plain_len - content_len);
+    for (size_t i = content_len; i < plain_len; i++)
+        raw_buffer[i] = pad;
 
     // 5. Encrypt
 #if defined(ESP8266)
-    aesLib.encrypt(raw_buffer, (uint16_t)plain_len, packet.ciphertext, (byte *)encryption_key, 128, packet.iv);
+    // The PKCS#7 padding is already applied to raw_buffer (its length is
+    // block aligned), so AESLib must not add its own padding block.
+    aesLib.set_paddingmode(paddingMode::Array);
+    uint8_t iv_copy[16];
+    memcpy(iv_copy, packet.iv, 16);
+    aesLib.encrypt(raw_buffer, (uint16_t)plain_len, packet.ciphertext, (byte *)encryption_key, 128, iv_copy);
 #elif defined(ESP32)
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
@@ -217,8 +227,7 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
     uint8_t iv_copy[16];
     memcpy(iv_copy, packet.iv, 16);
 
-    // plain_len is already a multiple of 16 (the string is zero padded up
-    // to the next block boundary), so no extra padding block is required.
+    // plain_len already includes the PKCS#7 padding block.
     mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, plain_len, iv_copy, raw_buffer, packet.ciphertext);
     mbedtls_aes_free(&aes);
 #endif
@@ -232,22 +241,25 @@ encrypted_packet_t encrypt_event(const esp_now_event_t &event, const char *encry
 // --- DECRYPT FUNCTION ---
 bool decrypt_event(const encrypted_packet_t &packet, const char *encryption_key, esp_now_event_t &out_event)
 {
-    uint8_t decrypted_buffer[MAX_CONTENT_LEN];
+    uint8_t decrypted_buffer[MAX_CIPHERTEXT_LEN];
     memset(decrypted_buffer, 0, sizeof(decrypted_buffer));
 
-    // actual_length is the length of the unpadded plaintext data; CBC needs
-    // a block aligned length, so round up.
+    // actual_length is the length of the unpadded plaintext data. The
+    // ciphertext length is the PKCS#7 padded length: a non-zero multiple
+    // of 16 that is strictly greater than plain_len.
     size_t plain_len = packet.actual_length;
     size_t dec_len = ((plain_len + 15) / 16) * 16;
-    if (dec_len < 16)
-        dec_len = 16;
+    if (dec_len <= plain_len)
+        dec_len += 16;
+    if (dec_len > sizeof(decrypted_buffer))
+        return false;
 
     uint8_t iv_copy[16];
     memcpy(iv_copy, packet.iv, 16);
 
 #if defined(ESP8266)
     memcpy(decrypted_buffer, packet.ciphertext, dec_len);
-    aesLib.decrypt(decrypted_buffer, (uint16_t)dec_len, decrypted_buffer, (byte *)encryption_key, 128, (byte *)packet.iv);
+    aesLib.decrypt(decrypted_buffer, (uint16_t)dec_len, decrypted_buffer, (byte *)encryption_key, 128, iv_copy);
 #elif defined(ESP32)
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
@@ -257,9 +269,20 @@ bool decrypt_event(const encrypted_packet_t &packet, const char *encryption_key,
     mbedtls_aes_free(&aes);
 #endif
 
-    // The decrypted buffer holds the serialized event string
-    // (e.g. "temp/ste:25.5","humi/ste:60"); the string is NUL-terminated
-    // within the unpadded plaintext length.
+    // Validate and strip the PKCS#7 padding. The unpadded plaintext is
+    // the serialized event string; NUL-terminate it before parsing.
+    uint8_t pad = decrypted_buffer[dec_len - 1];
+    if (pad == 0 || pad > 16 || pad > dec_len)
+        return false;
+    for (size_t i = 0; i < pad; i++)
+    {
+        if (decrypted_buffer[dec_len - 1 - i] != pad)
+            return false;
+    }
+    if (dec_len - pad != plain_len)
+        return false;
+    decrypted_buffer[plain_len] = '\0';
+
     return string_to_msg((const char *)decrypted_buffer, &out_event);
 }
 
